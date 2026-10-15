@@ -604,8 +604,14 @@ function ensureMonthSection(sheetName, monthName) {
 
 function ensureMonthlyFinanceSheets(spreadsheet) {
   [LIFESTYLE_SHEET, MANDATORY_SHEET].forEach(sheetName => {
+<<<<<<< HEAD
     const sheet = spreadsheet.getSheetByName(sheetName) || spreadsheet.insertSheet(sheetName);
     ensureAnnualRollupLabels(sheet, ANNUAL_ROLLUP_CELLS[sheetName]);
+=======
+    if (!spreadsheet.getSheetByName(sheetName)) {
+      spreadsheet.insertSheet(sheetName);
+    }
+>>>>>>> d016171 (edited setupFinanceSheets to create monthly tabs)
   });
 }
 
