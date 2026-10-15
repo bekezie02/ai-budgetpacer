@@ -1904,6 +1904,7 @@ function resyncTransactionsFromStart() {
 
   console.log(`Plaid cursors cleared for ${itemIds.length} linked item(s). Starting sync from the beginning of each item's available history; spreadsheet data was not cleared. The one-minute continuation trigger will resume any remaining pages.`);
   return dailyFinanceCheck();
+<<<<<<< HEAD
 }
 
 // =========================================================================
@@ -1930,6 +1931,8 @@ function resyncTransactionsFromStart() {
 
   console.log(`Plaid cursors cleared for ${itemIds.length} linked item(s). Starting sync from the beginning of each item's available history. Gmail reply thread and spreadsheet data were not cleared.`);
   return runDailyFinanceSync();
+=======
+>>>>>>> 6906f85 (optimized continuation trigger)
 }
 
 // =========================================================================
