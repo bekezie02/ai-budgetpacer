@@ -357,9 +357,13 @@ function sendFinanceSummaryEmail() {
 function dailyFinanceCheck(isContinuation) {
   ensureDailyFinanceContinuationTrigger();
 <<<<<<< HEAD
+<<<<<<< HEAD
   queuePreviousMonthFixedBudgetEmailIfDue();
 =======
 >>>>>>> 6906f85 (optimized continuation trigger)
+=======
+  queuePreviousMonthFixedBudgetEmailIfDue();
+>>>>>>> b45bc0e (added first-of-month fixed-budget set-aside email)
   const backfillWasActive =
     financeScriptProperties.getProperty("DAILY_FINANCE_BACKFILL_ACTIVE") === "true";
   const itemIds = JSON.parse(financeScriptProperties.getProperty("PLAID_ITEM_IDS") || "[]");
@@ -437,6 +441,8 @@ function dailyFinanceCheck(isContinuation) {
   sendPendingFixedBudgetAllocationEmail();
 =======
 >>>>>>> 6906f85 (optimized continuation trigger)
+
+  sendPendingFixedBudgetAllocationEmail();
 
   if (hasChanges) {
     sendFinanceSummaryEmail();
