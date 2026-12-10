@@ -1,4 +1,5 @@
 <<<<<<< HEAD
+<<<<<<< HEAD
 node_modules
 .env
 notes
@@ -18,3 +19,10 @@ notes/*.md
 !notes/Engineering_Decisions_and_Tradeoffs.md
 education/
 >>>>>>> 1658860 (updated .gitignore file)
+=======
+node_modules
+.env
+notes
+education
+.DS_Store
+>>>>>>> 4274070 (Added react client side #10)
