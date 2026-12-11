@@ -1,18 +1,83 @@
-const plaidClientId = properties.getProperty('PLAID_CLIENT_ID')
-const plaidSecret = properties.getProperty('PLAID_SECRET')
-const plaidURL = properties.getProperty('PLAID_URL')
+const plaidClientId = financeScriptProperties.getProperty('PLAID_CLIENT_ID')
+const plaidSecret = financeScriptProperties.getProperty('PLAID_SECRET')
+const plaidURL = financeScriptProperties.getProperty('PLAID_URL')
 const MY_EMAIL = Session.getEffectiveUser().getEmail();
+
+function getPlaidItemInstitutionName(itemId) {
+  const cacheKey = `PLAID_INSTITUTION_NAME_${itemId}`;
+  const cachedName = financeScriptProperties.getProperty(cacheKey);
+  if (cachedName) return cachedName;
+
+  const accessToken = financeScriptProperties.getProperty(`PLAID_ACCESS_TOKEN_${itemId}`);
+  if (!accessToken) {
+    console.warn(`Cannot look up bank name for Plaid Item ${itemId}: access token is missing.`);
+    return "Bank name unavailable";
+  }
+
+  try {
+    const itemResponse = UrlFetchApp.fetch(`${plaidURL}/item/get`, {
+      method: "post",
+      contentType: "application/json",
+      payload: JSON.stringify({
+        client_id: plaidClientId,
+        secret: plaidSecret,
+        access_token: accessToken
+      }),
+      muteHttpExceptions: true
+    });
+    const itemData = JSON.parse(itemResponse.getContentText());
+    if (itemResponse.getResponseCode() !== 200) {
+      throw new Error(`Plaid /item/get returned HTTP ${itemResponse.getResponseCode()}.`);
+    }
+    if (itemData.item?.institution_name) {
+      financeScriptProperties.setProperty(cacheKey, itemData.item.institution_name);
+      return itemData.item.institution_name;
+    }
+    const institutionId = itemData.item?.institution_id;
+    if (!institutionId) throw new Error("Plaid returned no institution ID for this Item.");
+
+    const institutionResponse = UrlFetchApp.fetch(`${plaidURL}/institutions/get_by_id`, {
+      method: "post",
+      contentType: "application/json",
+      payload: JSON.stringify({
+        client_id: plaidClientId,
+        secret: plaidSecret,
+        institution_id: institutionId,
+        country_codes: ["US"]
+      }),
+      muteHttpExceptions: true
+    });
+    const institutionData = JSON.parse(institutionResponse.getContentText());
+    if (institutionResponse.getResponseCode() !== 200) {
+      throw new Error(`Plaid /institutions/get_by_id returned HTTP ${institutionResponse.getResponseCode()}.`);
+    }
+    const institutionName = institutionData.institution?.name;
+    if (!institutionName) throw new Error(`Plaid returned no name for institution ${institutionId}.`);
+
+    financeScriptProperties.setProperty(cacheKey, institutionName);
+    return institutionName;
+  } catch (error) {
+    console.warn(`Could not determine bank name for Plaid Item ${itemId}: ${error.message || error}`);
+    return "Bank name unavailable";
+  }
+}
 
 // =========================================================================
 // CORE PLAID OPERATIONS
 // =========================================================================
 function runStep1() {
   try {
-    let user = properties.getProperty('PLAID_USER');
+    financeScriptProperties.deleteProperty('PLAID_LINK_MODE');
+    let user = financeScriptProperties.getProperty('PLAID_USER');
     if (!user) {
       user = Utilities.getUuid();
-      properties.setProperty('PLAID_USER', user);
+      financeScriptProperties.setProperty('PLAID_USER', user);
     }
+    const today = new Date();
+    const daysRequested = Math.floor(
+      (Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()) -
+        Date.UTC(today.getFullYear(), 0, 1)) / 86400000
+    ) + 1;
     const payload = {
       "client_id": plaidClientId,
       "secret": plaidSecret,
@@ -22,8 +87,8 @@ function runStep1() {
       "country_codes": ["US"],
       "language": "en",
       "transactions": {
-      "days_requested": 243
-    },
+        "days_requested": daysRequested
+      },
       "hosted_link": {}
     };
 
@@ -46,10 +111,52 @@ function runStep1() {
   }
 }
 
+function startPlaidItemReplacementLink() {
+  const itemIds = JSON.parse(financeScriptProperties.getProperty('PLAID_ITEM_IDS') || "[]");
+  if (itemIds.length === 0) {
+    throw new Error("Cannot start an Item replacement: no existing Plaid Items are linked.");
+  }
+  if (financeScriptProperties.getProperty('PLAID_PENDING_REPLACEMENT_ITEM_ID')) {
+    throw new Error("A Plaid Item replacement is already waiting for review or finalization.");
+  }
+
+  financeScriptProperties.deleteProperty('PLAID_REPLACEMENT_LINK_LAST_ERROR');
+  const hostedLinkUrl = runStep1();
+  if (!hostedLinkUrl) {
+    throw new Error("Could not create the Plaid Link session. Check the Apps Script execution log for the Link token response.");
+  }
+  financeScriptProperties.setProperty('PLAID_LINK_MODE', 'REPLACEMENT_REVIEW');
+  financeScriptProperties.setProperty('PLAID_REPLACEMENT_LINK_STARTED_AT', String(Date.now()));
+  return hostedLinkUrl;
+}
+
 function runStep2() {
   try {
+    const replacementReview = financeScriptProperties.getProperty('PLAID_LINK_MODE') === 'REPLACEMENT_REVIEW';
+    if (
+      financeScriptProperties.getProperty('PLAID_PENDING_REPLACEMENT_ITEM_ID') &&
+      !replacementReview
+    ) {
+      return { status: "error", message: "A Plaid Item replacement is still pending review. Finish or abandon that replacement before linking another Item." };
+    }
+    if (replacementReview) {
+      const startedAt = Number(financeScriptProperties.getProperty('PLAID_REPLACEMENT_LINK_STARTED_AT'));
+      if (!startedAt || Date.now() - startedAt > 25 * 60 * 1000) {
+        financeScriptProperties.deleteProperty('PLAID_LINK_MODE');
+        financeScriptProperties.deleteProperty('PLAID_REPLACEMENT_LINK_STARTED_AT');
+        return { status: "error", message: "The replacement Link session timed out. Send a new email with the subject Plaid Item Replacement to retry." };
+      }
+    }
+
     const linkToken = CacheService.getScriptCache().get('CURRENT_LINK_TOKEN');
-    if (!linkToken) return { status: "error", message: "Token expired out of cache memory." };
+    if (!linkToken) {
+      if (replacementReview) {
+        financeScriptProperties.deleteProperty('PLAID_LINK_MODE');
+        financeScriptProperties.deleteProperty('PLAID_REPLACEMENT_LINK_STARTED_AT');
+        return { status: "error", message: "The replacement Link token expired. Send a new email with the subject Plaid Item Replacement to retry." };
+      }
+      return { status: "error", message: "Token expired out of cache memory." };
+    }
 
     const getResponse = UrlFetchApp.fetch(`${plaidURL}/link/token/get`, {
       "method": "post",
@@ -60,11 +167,16 @@ function runStep2() {
 
     const getData = JSON.parse(getResponse.getContentText());
     if (getResponse.getResponseCode() !== 200) return { status: "error", message: getResponse.getContentText() };
-    if (!getData.link_sessions || getData.link_sessions.length === 0) return { status: "error", message: "No session array history." };
+    if (!getData.link_sessions || getData.link_sessions.length === 0) {
+      return replacementReview
+        ? { status: "pending" }
+        : { status: "error", message: "No session array history." };
+    }
 
     const latestSession = getData.link_sessions[0];
 
     if (!latestSession.results || !latestSession.results.item_add_results || latestSession.results.item_add_results.length === 0) {
+      if (replacementReview) return { status: "pending" };
       return { status: "error", message: "Login window closed or user did not finish bank authorization in time." };
     }
 
@@ -82,17 +194,33 @@ function runStep2() {
     const exchangeData = JSON.parse(exchangeResponse.getContentText());
 
     if (exchangeResponse.getResponseCode() === 200) {
-      let itemIds = properties.getProperty('PLAID_ITEM_IDS');
-      if (!itemIds) itemIds = "[]";
-      itemIds = JSON.parse(itemIds);
-      if (!itemIds.includes(exchangeData.item_id)) itemIds.push(exchangeData.item_id);
-      properties.setProperty('PLAID_ITEM_IDS', JSON.stringify(itemIds));
+      const itemIds = JSON.parse(financeScriptProperties.getProperty('PLAID_ITEM_IDS') || "[]");
+      const replacementReview = financeScriptProperties.getProperty('PLAID_LINK_MODE') === 'REPLACEMENT_REVIEW';
+      if (replacementReview && itemIds.includes(exchangeData.item_id)) {
+        return { status: "error", message: "The returned Plaid Item ID is already active; refusing to stage it as a replacement." };
+      }
+
       // FIXED: only set the access token for the item this exchange was
       // actually for — the old loop assigned this run's new token to every
       // item missing a stored token, which breaks as soon as more than one
       // item has ever been linked.
-      properties.setProperty(`PLAID_ACCESSS_TOKEN_${exchangeData.item_id}`, exchangeData.access_token);
+      financeScriptProperties.setProperty(`PLAID_ACCESS_TOKEN_${exchangeData.item_id}`, exchangeData.access_token);
 
+      if (replacementReview) {
+        financeScriptProperties.setProperty('PLAID_PENDING_REPLACEMENT_ITEM_ID', exchangeData.item_id);
+        financeScriptProperties.deleteProperty(`PLAID_CURSOR_${exchangeData.item_id}`);
+        financeScriptProperties.deleteProperty('PLAID_LINK_MODE');
+        financeScriptProperties.deleteProperty('PLAID_REPLACEMENT_LINK_STARTED_AT');
+        const reviewSheet = getPlaidReplacementReviewSheet(exchangeData.item_id);
+        return {
+          status: "success",
+          item_id: exchangeData.item_id,
+          message: `New Item connected. Its transactions are being staged automatically in "${reviewSheet.getName()}". A review email will arrive when staging is complete.`
+        };
+      }
+
+      if (!itemIds.includes(exchangeData.item_id)) itemIds.push(exchangeData.item_id);
+      financeScriptProperties.setProperty('PLAID_ITEM_IDS', JSON.stringify(itemIds));
       return { status: "success" };
     } else {
       return { status: "error", message: `Plaid exchange failed: ${exchangeResponse.getContentText()}` };
@@ -131,11 +259,10 @@ function fetchNextSyncPage(accessToken, cursor) {
     "secret": plaidSecret,
     "access_token": accessToken,
     "cursor": cursor,
-    // Smaller than Plaid's default (100) so each page finishes — and its
-    // cursor gets saved — well within Apps Script's execution time limit,
-    // even during a large backfill. More, smaller pages instead of fewer,
-    // bigger ones that risk never finishing.
-    "count": 50
+    // Keep pages small because each transaction can require several Sheets
+    // operations before the next cursor is saved. Smaller pages make timeout
+    // recovery progress reliably instead of repeatedly replaying a large page.
+    "count": 20
   };
 
   const requestOptions = {
@@ -191,8 +318,8 @@ function llm(prompt, options) {
   // per-request context budget, so it shouldn't be used to shrink this.
   const MAX_COMPLETION_TOKENS = options.maxCompletionTokens || 1200;
 
-  const groqKey = properties.getProperty("GROQ_API_KEY");
-  const groqUrl = properties.getProperty("GROQ_URL");
+  const groqKey = financeScriptProperties.getProperty("GROQ_API_KEY");
+  const groqUrl = financeScriptProperties.getProperty("GROQ_URL");
 
   const payload = {
     model: "openai/gpt-oss-20b",

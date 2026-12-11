@@ -1,10 +1,7 @@
 // =========================================================================
 // FINANCE EMAIL — uses the LLM (via llm() from util.gs, same Apps Script
-// project) in exactly two places: generateFinanceEmailSummary() and
-// parseCategoryReply(). Everything else here is deterministic — the model
-// is only asked to write feedback about numbers it's given, or to parse a
-// reply against a fixed whitelist, never to decide what the numbers are
-// or which category is "closest."
+// project) only to generate the qualitative finance summary. Everything
+// else here is deterministic.
 // =========================================================================
 const ANNUAL_SAVINGS_TARGET_LABEL = "Projected Annual Savings";
 const MANDATORY_ANNUAL_TARGET_LABEL = "Total Mandatory Costs Excluding Fixed Amounts";
@@ -194,9 +191,9 @@ CRITICAL — read this before writing anything:
   impression — every percentUsed figure below is already computed, don't recompute or estimate
   your own.
  
-* ${snapshot.unknownCount} transaction(s) are currently sitting uncategorized, waiting on a
-  reply to be filed into a budget category (see the list below this email). Mention this only
-  if the count is greater than 0, and frame it as the next action to take, not a problem.
+* ${snapshot.unknownCount} transaction(s) are currently sitting uncategorized, waiting to be
+  assigned from the Uncategorized Transactions sheet linked below. Mention this only if the
+  count is greater than 0, and frame it as the next action to take, not a problem.
  
 If (and only if) hasAnyDataThisYear is true, cover:
  
@@ -266,31 +263,26 @@ function buildUnknownSectionText() {
   const unknowns = getAllUnknownTransactions();
   if (unknowns.length === 0) return "";
 
-  const labels = listValidCategoryTargets()
-    .map(t => t.targetSheet.startsWith("FixedPool:") ? t.targetSheet.split(":")[1] : (t.targetField || t.targetSheet))
-    .filter(Boolean);
-
+  const unknownSheet = getFinanceSheet(UNKNOWN_SHEET);
+  const sheetUrl = `${getFinanceSpreadsheet().getUrl()}#gid=${unknownSheet.getSheetId()}`;
   const lines = unknowns.map(u => {
     const plaidCategory = u.rawCategory ? ` (Plaid: ${u.rawCategory})` : "";
     return `<li>[${u.transaction_id}] ${u.date} — ${u.name} — $${u.amount}${plaidCategory}</li>`;
   });
 
   const uncategorizedList = `<ul>${lines.join("")}</ul>`;
-  const labelsList = `<ul>${labels.map(l => `<li>${l}</li>`).join("")}</ul>`;
 
   return `
 <p><strong>UNCATEGORIZED TRANSACTIONS (${unknowns.length})</strong></p>
 ${uncategorizedList}
-<p><strong>To categorize these, reply to this email with one line per transaction:</strong></p>
-<p>&lt;transaction ID&gt;: &lt;category&gt;</p>
-<p><strong>Valid categories:</strong></p>
-${labelsList}
+  <p><a href="${sheetUrl}">Open the Uncategorized Transactions sheet</a> and choose a category from the <strong>Assign to Category</strong> dropdown for each transaction. Transactions with the same merchant and Plaid categories will be assigned together.</p>
 `;
 }
 
-/** Crude HTML-to-plain-text fallback for non-HTML email clients — display only, never re-parsed by anything (replies are parsed from HTML — see parseCategoryReply). */
+/** Crude HTML-to-plain-text fallback for non-HTML email clients. */
 function stripHtmlTags(html) {
   return html
+    .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)<\/a>/gi, "$2 ($1)")
     .replace(/<li>/gi, "\n- ")
     .replace(/<\/li>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
@@ -304,64 +296,12 @@ function stripHtmlTags(html) {
 }
 
 /**
- * Parses a reply's HTML into {transactionId, category} pairs. Reads the
- * raw HTML (not a separately-maintained plain-text copy) so there's only
- * one structure for the Unknown-transactions list to stay in sync — the
- * same buildUnknownSectionText() HTML that gets sent is what gets quoted
- * back in a reply and parsed here. Deliberately permissive on the category
- * text — validation against the exact-match whitelist happens downstream
- * in checkForCategoryReplies(), so a near-miss category gets reported back
- * to you instead of silently mis-filed by the LLM guessing the "closest" one.
- */
-function parseCategoryReply(replyPlaintext, validLabels) {
-  const prompt = `
-You are parsing the plaintext body of an email reply that assigns finance transaction IDs to
-categories. Only parse the person's own newly written text.
-
-Transaction IDs in the original (quoted) email are written in square brackets, like [abc123].
-
-Valid categories (for reference only — do not correct or guess-match, pass through what the
-person actually wrote):
-${validLabels.join(", ")}
-
-Email reply PlainText:
-"""
-${replyPlaintext}
-"""
-
-Return ONLY a JSON array (no markdown, no preamble) of objects: {"transactionId": "...", "category": "..."}.
-Only include entries that clearly reference a transaction ID from the original email.
-`;
-  const result = llm(prompt, { reasoningEffort: "low" });
-  if (!result.success) return { success: false, error: result.error };
-
-  try {
-    const clean = result.data.replace(/```json|```/g, "").trim();
-    const parsed = JSON.parse(clean);
-    const data = Array.isArray(parsed) ? parsed : [parsed];
-    if (!data.every(entry => entry && typeof entry === "object" && !Array.isArray(entry))) {
-      return { success: false, error: "LLM did not return transaction assignment objects" };
-    }
-    return { success: true, data };
-  } catch (e) {
-    return { success: false, error: "Failed to parse LLM JSON: " + e.toString() };
-  }
-}
-
-/**
- * Sends the email as HTML (with an auto-derived plain-text fallback for
- * non-HTML clients — display only, not what replies get parsed from) and
- * returns the sent thread's ID. GmailApp.sendEmail doesn't hand back the
- * sent message, so look it up immediately after — safe since Gmail sends
- * are synchronous and this runs at most a few times/day, so there's no
- * ambiguity about which thread it is.
+ * Sends the email as HTML with an auto-derived plain-text fallback for
+ * non-HTML clients.
  */
 function sendFinanceEmail(htmlBody, monthName) {
   const subject = `Finance Summary — ${monthName}`;
   GmailApp.sendEmail(MY_EMAIL, subject, stripHtmlTags(htmlBody), { htmlBody: htmlBody });
-
-  const threads = GmailApp.search(`in:sent subject:"${subject}" to:${MY_EMAIL}`, 0, 1);
-  return threads.length > 0 ? threads[0].getId() : null;
 }
 
 const FALLBACK_SUMMARY_HTML = "<p>This month's narrative summary couldn't be generated right now — the numbers and any uncategorized transactions are below.</p>";
@@ -393,12 +333,8 @@ function getSummaryHtmlWithRetry(snapshot, attempts) {
 }
 
 /**
- * Builds and sends the finance summary email, and re-points (or clears)
- * FINANCE_REPLY_THREAD_ID based on whatever's left in the Unknown bucket.
- * Called by the daily cron (gated on hasChanges) and by
- * checkForCategoryReplies() (unconditionally, right after resolving
- * replies) so the sheets/email reflect new categorizations immediately
- * instead of waiting for the next day's run.
+ * Builds and sends the finance summary email. Called by the daily cron
+ * when a sync changes spreadsheet data.
  *
  * The narrative summary is best-effort: if the LLM call fails or its
  * output is truncated, the email still sends with a fallback line rather
@@ -411,31 +347,266 @@ function sendFinanceSummaryEmail() {
 
   const unknownSection = buildUnknownSectionText();
   const htmlBody = summaryHtml + unknownSection;
-  const threadId = sendFinanceEmail(htmlBody, snapshot.monthName);
-
-  if (unknownSection) {
-    properties.setProperty('FINANCE_REPLY_THREAD_ID', threadId || "");
-  } else {
-    properties.deleteProperty('FINANCE_REPLY_THREAD_ID');
-  }
+  sendFinanceEmail(htmlBody, snapshot.monthName);
 }
 
 /**
  * Entry point for the daily trigger: sync, and only email if the sync
  * actually changed something in the sheets.
  */
-function dailyFinanceCheck() {
-  ensureMonthSectionsUpToDate();
+function dailyFinanceCheck(isContinuation) {
+  ensureDailyFinanceContinuationTrigger();
+  queuePreviousMonthFixedBudgetEmailIfDue();
+  const backfillWasActive =
+    financeScriptProperties.getProperty("DAILY_FINANCE_BACKFILL_ACTIVE") === "true";
+  const itemIds = JSON.parse(financeScriptProperties.getProperty("PLAID_ITEM_IDS") || "[]");
+  const startsFromBeginning = itemIds.some(itemId =>
+    !financeScriptProperties.getProperty(`PLAID_CURSOR_${itemId}`)
+  );
+  if (!backfillWasActive) {
+    financeScriptProperties.setProperty("DAILY_FINANCE_BACKFILL_ACTIVE", "true");
+    financeScriptProperties.setProperty("DAILY_FINANCE_BACKFILL_HAS_CHANGES", "false");
+    financeScriptProperties.setProperty("DAILY_FINANCE_BACKFILL_UNCATEGORIZED_COUNT", "0");
+    financeScriptProperties.deleteProperty("DAILY_FINANCE_BACKFILL_LAST_ERROR");
+  }
+  if (startsFromBeginning) {
+    financeScriptProperties.setProperty("DAILY_FINANCE_BACKFILL_STARTED_FROM_BEGINNING", "true");
+  }
+  if (!isContinuation) {
+    financeScriptProperties.deleteProperty("DAILY_FINANCE_MONTH_SECTIONS_READY");
+  }
+  if (financeScriptProperties.getProperty("DAILY_FINANCE_MONTH_SECTIONS_READY") !== "true") {
+    ensureMonthSectionsUpToDate();
+    financeScriptProperties.setProperty("DAILY_FINANCE_MONTH_SECTIONS_READY", "true");
+  }
+
   const syncResult = runDailyFinanceSync();
 
-  if (!syncResult.hasChanges) {
-    console.log("No finance changes today — skipping email.");
-    return;
+  const accumulatedChanges =
+    financeScriptProperties.getProperty("DAILY_FINANCE_BACKFILL_HAS_CHANGES") === "true";
+  const accumulatedUnknownCount = Number(
+    financeScriptProperties.getProperty("DAILY_FINANCE_BACKFILL_UNCATEGORIZED_COUNT") || 0
+  );
+
+  if (syncResult.errors.length > 0) {
+    const errorSummary = syncResult.errors.join("\n");
+    if (financeScriptProperties.getProperty("DAILY_FINANCE_BACKFILL_LAST_ERROR") !== errorSummary) {
+      MailApp.sendEmail({
+        to: MY_EMAIL,
+        subject: "❌ Plaid transaction sync needs attention",
+        body:
+          `The sync has not caught up with all active Items:\n\n${errorSummary}\n\n` +
+          `The one-minute continuation trigger will retry automatically.`
+      });
+      financeScriptProperties.setProperty("DAILY_FINANCE_BACKFILL_LAST_ERROR", errorSummary);
+    }
+  } else {
+    financeScriptProperties.deleteProperty("DAILY_FINANCE_BACKFILL_LAST_ERROR");
   }
 
-  sendFinanceSummaryEmail();
-
-  if (syncResult.uncategorizedCount > 0) {
-    console.warn(`${syncResult.uncategorizedCount} transaction(s) were uncategorized this run — check the Category Rules sheet.`);
+  if (syncResult.needsContinuation) {
+    financeScriptProperties.setProperty("DAILY_FINANCE_BACKFILL_ACTIVE", "true");
+    financeScriptProperties.setProperty(
+      "DAILY_FINANCE_BACKFILL_HAS_CHANGES",
+      String(accumulatedChanges || syncResult.hasChanges)
+    );
+    financeScriptProperties.setProperty(
+      "DAILY_FINANCE_BACKFILL_UNCATEGORIZED_COUNT",
+      String(accumulatedUnknownCount + syncResult.uncategorizedCount)
+    );
+    console.log("Daily transaction sync is still catching up; the one-minute continuation trigger will resume from the saved cursors.");
+    return syncResult;
   }
+
+  const hasChanges = accumulatedChanges || syncResult.hasChanges;
+  const uncategorizedCount = accumulatedUnknownCount + syncResult.uncategorizedCount;
+  const completedBackfill =
+    financeScriptProperties.getProperty("DAILY_FINANCE_BACKFILL_STARTED_FROM_BEGINNING") === "true" ||
+    syncResult.startedFromBeginning;
+
+  financeScriptProperties.setProperty("DAILY_FINANCE_BACKFILL_HAS_CHANGES", String(hasChanges));
+  financeScriptProperties.setProperty(
+    "DAILY_FINANCE_BACKFILL_UNCATEGORIZED_COUNT",
+    String(uncategorizedCount)
+  );
+
+  sendPendingFixedBudgetAllocationEmail();
+
+  if (hasChanges) {
+    sendFinanceSummaryEmail();
+  } else {
+    console.log("No finance changes today — skipping summary email.");
+  }
+
+  if (completedBackfill) {
+    sendDailySyncCompleteEmail();
+  }
+
+  if (uncategorizedCount > 0) {
+    console.warn(`${uncategorizedCount} transaction(s) were uncategorized during this sync — check the Category Rules sheet.`);
+  }
+
+  financeScriptProperties.deleteProperty("DAILY_FINANCE_BACKFILL_ACTIVE");
+  financeScriptProperties.deleteProperty("DAILY_FINANCE_BACKFILL_HAS_CHANGES");
+  financeScriptProperties.deleteProperty("DAILY_FINANCE_BACKFILL_UNCATEGORIZED_COUNT");
+  financeScriptProperties.deleteProperty("DAILY_FINANCE_BACKFILL_LAST_ERROR");
+  financeScriptProperties.deleteProperty("DAILY_FINANCE_BACKFILL_STARTED_FROM_BEGINNING");
+  financeScriptProperties.deleteProperty("DAILY_FINANCE_MONTH_SECTIONS_READY");
+  return syncResult;
+}
+
+function sendDailySyncCompleteEmail() {
+  const completedAt = Utilities.formatDate(
+    new Date(),
+    Session.getScriptTimeZone(),
+    "yyyy-MM-dd HH:mm:ss z"
+  );
+  MailApp.sendEmail({
+    to: MY_EMAIL,
+    subject: "✅ Plaid transaction sync caught up",
+    body:
+      `The Plaid transaction sync has caught up with the latest available updates for all active Items.\n` +
+      `Completed: ${completedAt}\n` +
+      `Tracked transaction window starts ${SYNC_START_DATE}.`
+  });
+}
+
+function getPreviousMonthKey(date) {
+  const timeZone = Session.getScriptTimeZone();
+  const currentYearMonth = Utilities.formatDate(date, timeZone, "yyyy-MM").split("-");
+  const previousMonth = new Date(
+    Number(currentYearMonth[0]),
+    Number(currentYearMonth[1]) - 2,
+    1
+  );
+  return Utilities.formatDate(previousMonth, timeZone, "yyyy-MM");
+}
+
+function queuePreviousMonthFixedBudgetEmailIfDue() {
+  const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "d");
+  if (today !== "1") return;
+
+  const monthKey = getPreviousMonthKey(new Date());
+  const lastProcessedMonth = financeScriptProperties.getProperty(
+    "FIXED_BUDGET_ALLOCATION_LAST_PROCESSED_MONTH"
+  );
+  if (lastProcessedMonth === monthKey) return;
+
+  financeScriptProperties.setProperty("FIXED_BUDGET_ALLOCATION_PENDING_MONTH", monthKey);
+}
+
+function getFixedPoolMonthlyActivity(monthKey) {
+  const pools = [];
+  let transactionCount = 0;
+  let totalSuggestedAmount = 0;
+  const spreadsheet = getFinanceSpreadsheet();
+
+  spreadsheet.getSheets().forEach(sheet => {
+    const sheetName = sheet.getName();
+    if (!sheetName.startsWith(FIXED_POOL_PREFIX)) return;
+
+    const lastRow = sheet.getLastRow();
+    if (lastRow < FIXED_POOL_LEDGER_START_ROW) return;
+
+    const rows = sheet.getRange(
+      FIXED_POOL_LEDGER_START_ROW,
+      1,
+      lastRow - FIXED_POOL_LEDGER_START_ROW + 1,
+      4
+    ).getValues();
+    let poolTransactions = 0;
+    let netSpend = 0;
+
+    rows.forEach(([dateValue, , amountValue, transactionId]) => {
+      if (!transactionId) return;
+      const date = dateValue instanceof Date
+        ? Utilities.formatDate(dateValue, Session.getScriptTimeZone(), "yyyy-MM")
+        : String(dateValue || "").trim().slice(0, 7);
+      const dateParts = date.match(/^(\d{4})-(\d{2})$/);
+      if (!dateParts || Number(dateParts[2]) < 1 || Number(dateParts[2]) > 12) {
+        throw new Error(`Invalid transaction date in "${sheetName}" for transaction ${transactionId}: "${dateValue}".`);
+      }
+      if (date !== monthKey) return;
+
+      const amount = Number(amountValue);
+      if (
+        amountValue === "" ||
+        amountValue === null ||
+        amountValue === undefined ||
+        !Number.isFinite(amount)
+      ) {
+        throw new Error(`Invalid transaction amount in "${sheetName}" for transaction ${transactionId}: "${amountValue}".`);
+      }
+      poolTransactions++;
+      netSpend += amount;
+    });
+
+    if (poolTransactions > 0) {
+      const suggestedAmount = Math.max(0, netSpend);
+      pools.push({
+        name: sheetName.slice(FIXED_POOL_PREFIX.length),
+        transactionCount: poolTransactions,
+        netSpend,
+        suggestedAmount
+      });
+      transactionCount += poolTransactions;
+      totalSuggestedAmount += suggestedAmount;
+    }
+  });
+
+  return { pools, transactionCount, totalSuggestedAmount };
+}
+
+function sendPendingFixedBudgetAllocationEmail() {
+  const monthKey = financeScriptProperties.getProperty("FIXED_BUDGET_ALLOCATION_PENDING_MONTH");
+  if (!monthKey) return;
+
+  const activity = getFixedPoolMonthlyActivity(monthKey);
+  const [year, month] = monthKey.split("-").map(Number);
+  const monthLabel = Utilities.formatDate(
+    new Date(year, month - 1, 1),
+    Session.getScriptTimeZone(),
+    "MMMM yyyy"
+  );
+
+  if (activity.transactionCount > 0) {
+    const rows = activity.pools.map(pool =>
+      `<tr><td>${escapeFinanceHtml(pool.name)}</td><td>${pool.transactionCount}</td>` +
+      `<td>${formatFinanceCurrency(pool.netSpend)}</td>` +
+      `<td>${formatFinanceCurrency(pool.suggestedAmount)}</td></tr>`
+    ).join("");
+    const htmlBody =
+      `<p>Here is the fixed-budget activity dated in <strong>${monthLabel}</strong>.</p>` +
+      `<p>The suggested set-aside matches each pool's net transactions for the month (spending less any refunds). It is an estimate, not an instruction to transfer funds.</p>` +
+      `<table border="1" cellpadding="6" cellspacing="0">` +
+      `<thead><tr><th>Fixed budget</th><th>Transactions</th><th>Net monthly activity</th><th>Suggested amount to set aside</th></tr></thead>` +
+      `<tbody>${rows}</tbody>` +
+      `<tfoot><tr><th colspan="3">Total suggested set-aside</th><th>${formatFinanceCurrency(activity.totalSuggestedAmount)}</th></tr></tfoot>` +
+      `</table>`;
+
+    GmailApp.sendEmail(
+      MY_EMAIL,
+      `Fixed Budget Set-Aside — ${monthLabel}`,
+      stripHtmlTags(htmlBody),
+      { htmlBody }
+    );
+  } else {
+    console.log(`No fixed-budget transactions found for ${monthLabel}; no set-aside email sent.`);
+  }
+
+  financeScriptProperties.setProperty("FIXED_BUDGET_ALLOCATION_LAST_PROCESSED_MONTH", monthKey);
+  financeScriptProperties.deleteProperty("FIXED_BUDGET_ALLOCATION_PENDING_MONTH");
+}
+
+function formatFinanceCurrency(amount) {
+  return `$${Number(amount).toFixed(2)}`;
+}
+
+function escapeFinanceHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }

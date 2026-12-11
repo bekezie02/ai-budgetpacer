@@ -1,0 +1,7 @@
+node_modules/
+.env
+notes/*.md
+!notes/WeWeb_Google_Cloud_Run_Architecture_Blueprint.md
+!notes/Product_Vision_and_Roadmap.md
+!notes/Engineering_Decisions_and_Tradeoffs.md
+education/
